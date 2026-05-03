@@ -21,14 +21,128 @@ from data.dataset_video_test import VideoRecurrentTestDataset, VideoTestVimeo90K
     SingleVideoRecurrentTestDataset, VFI_DAVIS, VFI_UCF101, VFI_Vid4
 
 
+def _extract_state_dict_from_checkpoint(ckpt_obj, preferred_key=None):
+    """Extract a model state_dict from common checkpoint formats."""
+    if preferred_key:
+        if not isinstance(ckpt_obj, dict):
+            raise KeyError(
+                f"state_dict_key='{preferred_key}' was set, but checkpoint root is {type(ckpt_obj)}."
+            )
+        if preferred_key not in ckpt_obj:
+            raise KeyError(
+                f"state_dict_key='{preferred_key}' not found. available_keys={list(ckpt_obj.keys())}"
+            )
+        state = ckpt_obj[preferred_key]
+        if not isinstance(state, dict):
+            raise TypeError(
+                f"checkpoint['{preferred_key}'] must be a mapping, got {type(state)}."
+            )
+        return state, preferred_key
+
+    if isinstance(ckpt_obj, dict):
+        for key in ("params", "state_dict", "params_ema", "model_state_dict"):
+            value = ckpt_obj.get(key)
+            if isinstance(value, dict):
+                return value, key
+
+        if ckpt_obj and all(torch.is_tensor(v) for v in ckpt_obj.values()):
+            return ckpt_obj, "<root>"
+
+    raise ValueError(
+        "Failed to infer state_dict from checkpoint. "
+        "Set --state_dict_key explicitly (e.g., state_dict / params / params_ema)."
+    )
+
+
+def _strip_known_prefixes(state_dict):
+    """Strip common wrapper prefixes until keys stabilize."""
+    stripped = state_dict
+    changed = False
+    prefixes = ("module.", "model.", "_orig_mod.")
+
+    while True:
+        keys = list(stripped.keys())
+        applied = False
+        for prefix in prefixes:
+            if keys and all(k.startswith(prefix) for k in keys):
+                stripped = {k[len(prefix):]: v for k, v in stripped.items()}
+                changed = True
+                applied = True
+                break
+        if not applied:
+            break
+    return stripped, changed
+
+
+def _load_model_weights(model, model_path, state_dict_key=None, strict=True):
+    ckpt = torch.load(model_path, map_location='cpu', weights_only=False)
+    state_dict, used_key = _extract_state_dict_from_checkpoint(ckpt, preferred_key=state_dict_key)
+
+    candidates = OrderedDict()
+    candidates["raw"] = state_dict
+    stripped_state, changed = _strip_known_prefixes(state_dict)
+    if changed:
+        candidates["strip_prefixes"] = stripped_state
+
+    last_err = None
+    for name, candidate_state in candidates.items():
+        try:
+            model.load_state_dict(candidate_state, strict=strict)
+            print(
+                f"loaded model from {model_path} using key='{used_key}', candidate='{name}', strict={strict}"
+            )
+            return
+        except RuntimeError as err:
+            last_err = err
+            err_head = str(err).splitlines()[0] if str(err) else "RuntimeError"
+            print(f"failed loading candidate='{name}' from {model_path}: {err_head}")
+
+    raise RuntimeError(f"Unable to load checkpoint: {model_path}") from last_err
+
+
+def _apply_rgb_norm(x, args, reverse=False):
+    """Apply/undo channel-wise RGB normalization on the first 3 channels."""
+    if len(args.raw_mean) != 3 or len(args.raw_std) != 3:
+        raise ValueError(f'raw_mean/raw_std must have 3 values, got {args.raw_mean} / {args.raw_std}')
+
+    data_scale = [args.sigma_data / std for std in args.raw_std]
+    data_bias = [args.mu_data - mean * scale for mean, scale in zip(args.raw_mean, data_scale)]
+    scale = torch.tensor(data_scale, device=x.device, dtype=x.dtype).view(1, 1, 3, 1, 1)
+    bias = torch.tensor(data_bias, device=x.device, dtype=x.dtype).view(1, 1, 3, 1, 1)
+
+    x_rgb = x[:, :, :3, :, :]
+    if reverse:
+        x_rgb = (x_rgb - bias) / scale
+    else:
+        x_rgb = x_rgb * scale + bias
+
+    if x.shape[2] > 3:
+        return torch.cat([x_rgb, x[:, :, 3:, :, :]], dim=2)
+    return x_rgb
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--task', type=str, default='001_VRT_videosr_bi_REDS_6frames', help='tasks: 001 to 008')
+    parser.add_argument('--task', type=str, default='001_VRT_videosr_bi_REDS_6frames', help='tasks: 001 to 010')
     parser.add_argument('--sigma', type=int, default=0, help='noise level for denoising: 10, 20, 30, 40, 50')
     parser.add_argument('--folder_lq', type=str, default='testsets/REDS4/sharp_bicubic',
                         help='input low-quality test video folder')
     parser.add_argument('--folder_gt', type=str, default=None,
                         help='input ground-truth test video folder')
+    parser.add_argument('--model_path', type=str, default=None,
+                        help='custom checkpoint path (.pth/.pt/.ckpt). if set, skip model_zoo auto-select')
+    parser.add_argument('--state_dict_key', type=str, default=None,
+                        help='explicit checkpoint key for model weights, e.g. params/state_dict')
+    parser.add_argument('--no_strict_load', action='store_true',
+                        help='disable strict key matching when loading custom checkpoints')
+    parser.add_argument('--apply_rgb_norm', action='store_true',
+                        help='apply gsd-style RGB normalization before inference and reverse on output')
+    parser.add_argument('--mu_data', type=float, default=0.0, help='normalization mu_data')
+    parser.add_argument('--sigma_data', type=float, default=0.5, help='normalization sigma_data')
+    parser.add_argument('--raw_mean', type=float, nargs=3,
+                        default=[0.40556082, 0.419645, 0.42159992], help='raw RGB mean')
+    parser.add_argument('--raw_std', type=float, nargs=3,
+                        default=[0.22640711, 0.21480016, 0.21828847], help='raw RGB std')
     parser.add_argument('--tile', type=int, nargs='+', default=[40,128,128],
                         help='Tile size, [0,0,0] for no tile during testing (testing as a whole)')
     parser.add_argument('--tile_overlap', type=int, nargs='+', default=[2,20,20],
@@ -86,7 +200,11 @@ def main():
 
         # inference
         with torch.no_grad():
+            if args.apply_rgb_norm:
+                lq = _apply_rgb_norm(lq, args, reverse=False)
             output = test_video(lq, model, args)
+            if args.apply_rgb_norm:
+                output = _apply_rgb_norm(output, args, reverse=True)
 
         if 'videofi' in args.task:
             output = output[:, :1, ...]
@@ -223,6 +341,16 @@ def prepare_model_dataset(args):
         args.window_size = [6,8,8]
         args.nonblind_denoising = True
 
+    elif args.task == '010_VRT_videodenoising_blind':
+        model = net(upscale=1, img_size=[6,192,192], window_size=[6,8,8], depths=[8,8,8,8,8,8,8, 4,4, 4,4],
+                    indep_reconsts=[9,10], embed_dims=[96,96,96,96,96,96,96, 120,120, 120,120],
+                    num_heads=[6,6,6,6,6,6,6, 6,6, 6,6], pa_frames=2, deformable_groups=16,
+                    nonblind_denoising=False)
+        datasets = ['CRVD']
+        args.scale = 1
+        args.window_size = [6,8,8]
+        args.nonblind_denoising = False
+
     elif args.task == '009_VRT_videofi_Vimeo_4frames':
         model = net(upscale=1, out_chans=3, img_size=[4,192,192], window_size=[4,8,8], depths=[8,8,8,8,8,8,8, 4,4, 4,4],
                     indep_reconsts=[], embed_dims=[96,96,96,96,96,96,96, 120,120, 120,120],
@@ -232,19 +360,27 @@ def prepare_model_dataset(args):
         args.window_size = [4,8,8]
         args.nonblind_denoising = False
 
-    # download model
-    model_path = f'model_zoo/vrt/{args.task}.pth'
-    if os.path.exists(model_path):
-        print(f'loading model from ./model_zoo/vrt/{model_path}')
     else:
+        raise ValueError(f'Unsupported task: {args.task}')
+
+    model_path = args.model_path if args.model_path else f'model_zoo/vrt/{args.task}.pth'
+    if os.path.exists(model_path):
+        print(f'loading model from {model_path}')
+    else:
+        if args.model_path:
+            raise FileNotFoundError(f'custom model_path does not exist: {model_path}')
         os.makedirs(os.path.dirname(model_path), exist_ok=True)
         url = 'https://github.com/JingyunLiang/VRT/releases/download/v0.0/{}'.format(os.path.basename(model_path))
         r = requests.get(url, allow_redirects=True)
         print(f'downloading model {model_path}')
         open(model_path, 'wb').write(r.content)
 
-    pretrained_model = torch.load(model_path)
-    model.load_state_dict(pretrained_model['params'] if 'params' in pretrained_model.keys() else pretrained_model, strict=True)
+    _load_model_weights(
+        model,
+        model_path,
+        state_dict_key=args.state_dict_key,
+        strict=(not args.no_strict_load),
+    )
 
     # download datasets
     if os.path.exists(f'{args.folder_lq}'):
